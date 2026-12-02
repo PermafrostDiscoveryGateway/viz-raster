@@ -27,9 +27,10 @@ dependencies = [
     "shapely >= 2",
     "geopandas >= 0.12.2",
     "coloraide >= 0.10",
-    "colormaps == 0.4.0",
+    "colormaps >= 0.4.2",
     "Pillow >= 9",
     "rasterio >= 1.3.8",
+    "rio-tiler",
 ]
 
 [project.urls]
