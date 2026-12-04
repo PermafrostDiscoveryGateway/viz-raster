@@ -3,7 +3,7 @@
 These are the GeoTIFF-input counterparts of ``rasterize_tile`` and
 ``render_web_tile``: ``tile_from_rasters`` cuts one tile out of a set of
 source GeoTIFFs (in any CRS, overlapping or not) and writes it as a
-float32 GeoTIFF (with NaN as nodata by default), and
+float GeoTIFF (with NaN as nodata by default), and
 ``render_geotiff_tile`` styles one band of such a tile as a PNG. Every zoom level is read directly from the sources, so no
 parent tiles need to be composed. ``describe_sources`` and
 ``calculate_source_ranges`` provide what a caller needs to plan the
@@ -115,7 +115,8 @@ def describe_sources(source_paths, crs="EPSG:4326"):
     -------
     list of dict
         One dict per source with ``path``, ``bounds`` (west, south, east,
-        north in ``crs``), ``count``, ``nodata``, ``band_names`` and
+        north in ``crs``; for a geographic ``crs``, west > east when the
+        source crosses the antimeridian), ``count``, ``nodata``, ``band_names`` and
         ``has_overviews`` (False only for sources larger than 512 pixels
         on both sides that have no overviews).
     """
@@ -194,6 +195,8 @@ def calculate_source_ranges(
         mins, maxs = [], []
         for path in paths:
             with rasterio.open(path) as src:
+                if bidx > src.count:
+                    raise ValueError(f"{path} has no band {bidx}")
                 scale = max(1.0, max(src.width, src.height) / sample_size)
                 shape = (
                     max(1, int(src.height / scale)),
@@ -239,7 +242,7 @@ def tile_from_rasters(
     pixel_selection="first",
     overwrite=False,
 ):
-    """Cut one tile from source GeoTIFFs and write it as a float32 GeoTIFF.
+    """Cut one tile from source GeoTIFFs and write it as a float GeoTIFF.
 
     The sources are reprojected into the tile and mosaicked: where they
     overlap, ``pixel_selection`` picks the value (by default, the first
@@ -252,7 +255,10 @@ def tile_from_rasters(
         Source GeoTIFFs, in priority order; all must have the same bands.
         Sources that don't intersect the tile are skipped.
     output_path : str or pathlib.Path
-        Destination GeoTIFF; it has all bands of the sources.
+        Destination GeoTIFF; it has all bands of the sources, with the
+        first source's band descriptions. It is float32, or float64 when
+        the sources' values don't fit float32 exactly (e.g. float64 or
+        32-bit integer sources).
     bounds : dict or sequence
         Tile bounds in ``crs``: a dict with ``left``, ``right``,
         ``bottom``, ``top`` keys, or (left, bottom, right, top).
@@ -288,6 +294,8 @@ def tile_from_rasters(
     height, width = (int(v) for v in shape)
     if nodata is None:
         nodata = math.nan
+    with rasterio.open(paths[0]) as src:
+        descriptions = src.descriptions
 
     def read(asset, *args, **kwargs):
         with Reader(asset) as src:
@@ -309,12 +317,14 @@ def tile_from_rasters(
         output_path.unlink(missing_ok=True)
         return None
 
-    arr = np.ma.masked_invalid(img.array.astype("float32"))
+    # float32 unless that would round or overflow the source values
+    dtype = np.result_type(np.float32, img.array.dtype)
+    arr = np.ma.masked_invalid(img.array.astype(dtype))
     invalid = np.ma.getmaskarray(arr)
     if invalid.all():
         output_path.unlink(missing_ok=True)
         return None
-    data = np.where(invalid, nodata, arr.data).astype("float32")
+    data = np.where(invalid, nodata, arr.data).astype(dtype)
 
     def produce(temp):
         profile = {
@@ -322,13 +332,16 @@ def tile_from_rasters(
             "height": height,
             "width": width,
             "count": data.shape[0],
-            "dtype": "float32",
+            "dtype": dtype.name,
             "crs": crs,
             "transform": from_bounds(*bbox, width, height),
             "nodata": nodata,
         }
         with rasterio.open(temp, "w", **profile) as dst:
             dst.write(data)
+            for i, description in enumerate(descriptions, start=1):
+                if description:
+                    dst.set_band_description(i, description)
 
     return _produce(output_path, True, _valid_raster, produce)
 
@@ -368,7 +381,9 @@ def render_geotiff_tile(
     value_range : pair or dict
         ``(min, max)`` mapped to the first and last palette colors, or a
         dict with ``min``/``max`` keys. An end that is None is taken from
-        this tile's valid pixels. Ends must be finite, and min <= max.
+        this tile's valid pixels; if that end falls on the wrong side of
+        the given end (e.g. min 0 on an all-negative tile), all pixels get
+        the color of the given end. Ends must be finite, and min <= max.
     palette : Palette, dict, or sequence
         Style for values; dicts take ``colors`` plus optional ``nodata_color``.
     nodata : float, optional
@@ -392,6 +407,8 @@ def render_geotiff_tile(
     for end in (lo, hi):
         if end is not None and not _is_finite_number(end):
             raise ValueError(f"value_range ends must be finite or None: {value_range}")
+    if lo is not None and hi is not None and lo > hi:
+        raise ValueError(f"value_range min ({lo}) is greater than max ({hi})")
     with rasterio.open(input_path) as src:
         if band < 1 or band > src.count:
             raise ValueError(f"Invalid band: {band}")
@@ -406,10 +423,16 @@ def render_geotiff_tile(
 
     if lo is None or hi is None:
         valid = data[~mask]
-        lo = float(valid.min()) if lo is None else lo
-        hi = float(valid.max()) if hi is None else hi
-    if lo > hi:
-        raise ValueError(f"value_range min ({lo}) is greater than max ({hi})")
+        vmin, vmax = float(valid.min()), float(valid.max())
+        # If the computed end reaches past the given one, every valid pixel
+        # is at or beyond the given end, so any opposite end gives all of
+        # them that end's color.
+        if lo is None and hi is None:
+            lo, hi = vmin, vmax
+        elif lo is None:
+            lo = vmin if vmin < hi else hi - 1
+        else:
+            hi = vmax if vmax > lo else lo + 1
 
     image = np.where(mask, NODATA_SENTINEL, data.astype("float64"))
     style = _as_palette(palette)

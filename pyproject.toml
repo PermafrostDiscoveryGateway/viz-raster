@@ -30,7 +30,7 @@ dependencies = [
     "colormaps >= 0.4.2",
     "Pillow >= 9",
     "rasterio >= 1.3.8",
-    "rio-tiler",
+    "rio-tiler >= 5",
 ]
 
 [project.urls]

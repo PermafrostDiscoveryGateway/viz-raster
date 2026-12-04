@@ -401,13 +401,98 @@ def test_render_rejects_non_finite_value_range(tmp_path, value_range):
         render(tif, tmp_path / "t.png", value_range=value_range)
 
 
-def test_render_rejects_min_above_filled_max(tmp_path):
+@pytest.mark.parametrize(
+    "value_range, values, color",
+    [
+        ((5, None), 1, 0),  # all below the given min: first color
+        ((5, None), 5, 0),
+        ((None, -5), 1, 255),  # all above the given max: last color
+        ((None, -5), -5, 255),
+    ],
+)
+def test_render_one_sided_range_past_the_data(tmp_path, value_range, values, color):
+    tile = morecantile.Tile(8, 3, 3)
+    src = write_tif(tmp_path / "in.tif", np.full((8, 8), values), WGS.xy_bounds(tile))
+    tif = cut([src], tmp_path / "t.tif", tile)
+
+    png = render(tif, tmp_path / "t.png", value_range=value_range)
+
+    assert rgba(png, 128, 128) == tuple(int(c) for c in GRAY.rgba_list[color])
+
+
+def test_render_one_sided_range_within_the_data(tmp_path):
+    tile = morecantile.Tile(8, 3, 3)
+    data = np.tile(np.linspace(4.5, 9, 8, dtype="float32"), (8, 1))
+    src = write_tif(tmp_path / "in.tif", data, WGS.xy_bounds(tile))
+    tif = cut([src], tmp_path / "t.tif", tile)
+
+    png = render(tif, tmp_path / "t.png", value_range=(None, 5))
+
+    # the min comes from the tile (4.5), not from max - 1
+    assert rgba(png, 128, 0) == gray(0, 0, 1)
+
+
+def test_render_rejects_min_above_max(tmp_path):
     tile = morecantile.Tile(8, 3, 3)
     src = write_tif(tmp_path / "in.tif", np.ones((8, 8)), WGS.xy_bounds(tile))
     tif = cut([src], tmp_path / "t.tif", tile)
+    png = render(tif, tmp_path / "t.png")
 
+    # also when the output exists already
     with pytest.raises(ValueError, match="greater than max"):
-        render(tif, tmp_path / "t.png", value_range=(5, None))
+        render(tif, png, value_range=(10, 0))
+
+
+@pytest.mark.parametrize(
+    "dtype, value, out_dtype",
+    [
+        ("int16", 12345, "float32"),
+        ("uint8", 200, "float32"),
+        ("int32", 2**24 + 1, "float64"),
+        ("float64", 1e300, "float64"),
+    ],
+)
+def test_tile_dtype_keeps_source_values(tmp_path, dtype, value, out_dtype):
+    tile = morecantile.Tile(8, 3, 3)
+    path = tmp_path / "in.tif"
+    with rasterio.open(
+        path,
+        "w",
+        driver="GTiff",
+        height=8,
+        width=8,
+        count=1,
+        dtype=dtype,
+        crs="EPSG:4326",
+        transform=from_bounds(*WGS.xy_bounds(tile), 8, 8),
+    ) as dst:
+        dst.write(np.full((1, 8, 8), value, dtype=dtype))
+
+    tif = cut([path], tmp_path / "t.tif", tile)
+
+    with rasterio.open(tif) as ds:
+        assert ds.dtypes == (out_dtype,)
+        assert (ds.read(1) == value).all()
+
+
+def test_tile_keeps_band_descriptions(tmp_path):
+    tile = morecantile.Tile(8, 3, 3)
+    src = write_tif(tmp_path / "in.tif", np.ones((2, 8, 8)), WGS.xy_bounds(tile))
+    with rasterio.open(src, "r+") as ds:
+        ds.set_band_description(1, "thickness")
+
+    tif = cut([src], tmp_path / "t.tif", tile)
+
+    with rasterio.open(tif) as ds:
+        assert ds.descriptions == ("thickness", None)
+
+
+def test_calculate_source_ranges_reports_missing_band(tmp_path):
+    one = write_tif(tmp_path / "one.tif", np.ones((8, 8)), (0, 0, 1, 1))
+    two = write_tif(tmp_path / "two.tif", np.ones((2, 8, 8)), (1, 0, 2, 1))
+
+    with pytest.raises(ValueError, match="has no band 2"):
+        calculate_source_ranges([two, one], bands=[2])
 
 
 def test_render_checks_arguments_when_output_exists(tmp_path):

@@ -1209,7 +1209,7 @@ requires-dist = [
     { name = "pre-commit", marker = "extra == 'dev'", specifier = ">=3.5.0" },
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=7" },
     { name = "rasterio", specifier = ">=1.3.8" },
-    { name = "rio-tiler" },
+    { name = "rio-tiler", specifier = ">=5" },
     { name = "shapely", specifier = ">=2" },
 ]
 provides-extras = ["dev"]

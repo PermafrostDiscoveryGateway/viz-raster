@@ -175,8 +175,8 @@ render_geotiff_tile("tile.tif", "tile.png", band=1, value_range=(0, 9),
                     palette=(["#000000", "#ffffff"], "#00000000"), nodata=None)
 ```
 
-`tile_from_rasters` writes all bands as float32, with NaN as nodata unless
-`nodata` is given. `render_geotiff_tile` makes pixels transparent when
+`tile_from_rasters` writes all bands as float32 (float64 when the sources
+need it to keep their values), with NaN as nodata unless `nodata` is given. `render_geotiff_tile` makes pixels transparent when
 they are NaN, equal the file's nodata value, or equal `nodata`, comparing in
 float32 so that values such as -9999.9 match. Both return None when there is
 no valid data, and remove any existing output file so that outdated tiles
