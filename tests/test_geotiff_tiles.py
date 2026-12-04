@@ -288,15 +288,31 @@ def test_calculate_source_ranges_ignore_nodata(tmp_path):
     assert calculate_source_ranges([pb], bands=[2]) == [(None, None)]
 
 
-def test_rio_tiler_warnings_are_hidden(tmp_path, recwarn):
+def test_rio_tiler_warnings_are_hidden(tmp_path):
     # Over 512 px without overviews, and z0 is below its native zoom range
     src = write_tif(tmp_path / "in.tif", np.ones((600, 600)), (-100, 0, -99, 1))
+    # In a new process: pytest's own warning capture overrides the filters
+    # that pdgraster installs at import
+    script = f"""
+import morecantile
+from pdgraster import tile_from_rasters
+tms = morecantile.tms.get("WGS1984Quad")
+assert tile_from_rasters(
+    [{str(src)!r}], {str(tmp_path / "t.tif")!r},
+    bounds=tms.xy_bounds(morecantile.Tile(0, 0, 0)),
+    crs=tms.rasterio_crs, shape=(256, 256),
+)
+"""
 
-    assert cut([src], tmp_path / "t.tif", morecantile.Tile(0, 0, 0))
+    result = subprocess.run(
+        [sys.executable, "-W", "default", "-c", script],
+        capture_output=True,
+        text=True,
+    )
 
-    shown = " ".join(str(w.message) for w in recwarn)
-    assert "Overviews" not in shown
-    assert "minzoom" not in shown
+    assert result.returncode == 0, result.stderr
+    assert "Overviews" not in result.stderr
+    assert "minzoom" not in result.stderr
 
 
 def test_cli_cuts_and_renders_a_tile(tmp_path):
@@ -505,3 +521,87 @@ def test_render_checks_arguments_when_output_exists(tmp_path):
         render(tif, png, band=2)
     with pytest.raises(ValueError, match="finite"):
         render(tif, png, value_range=(0, np.nan))
+
+
+def test_internal_mask_is_nodata(tmp_path):
+    tile = morecantile.Tile(8, 3, 3)
+    src = write_tif(
+        tmp_path / "in.tif", np.full((8, 8), 2), WGS.xy_bounds(tile), nodata=None
+    )
+    tif = cut([src], tmp_path / "t.tif", tile)
+    mask = np.full((256, 256), 255, dtype="uint8")
+    mask[:128] = 0
+    with rasterio.open(tif, "r+") as ds:
+        ds.nodata = None
+        ds.write_mask(mask)
+
+    png = render(tif, tmp_path / "t.png")
+
+    assert rgba(png, 64, 128)[3] == 0
+    assert rgba(png, 192, 128) == gray(2, 0, 3)
+    with rasterio.open(tif, "r+") as ds:
+        ds.write_mask(np.zeros((256, 256), dtype="uint8"))
+    assert render(tif, tmp_path / "t.png", overwrite=True) is None
+
+
+def test_real_value_at_float32_min_is_not_nodata(tmp_path):
+    tile = morecantile.Tile(8, 3, 3)
+    low = float(np.finfo(np.float32).min)
+    src = write_tif(tmp_path / "in.tif", np.full((8, 8), low), WGS.xy_bounds(tile))
+    tif = cut([src], tmp_path / "t.tif", tile)
+
+    png = render(tif, tmp_path / "t.png", value_range=(None, 0))
+
+    assert rgba(png, 128, 128) == tuple(int(c) for c in GRAY.rgba_list[0])
+
+
+def test_one_sided_range_past_huge_values(tmp_path):
+    tile = morecantile.Tile(8, 3, 3)
+    value = 2.0**60
+    src = write_tif(tmp_path / "in.tif", np.full((8, 8), value), WGS.xy_bounds(tile))
+    tif = cut([src], tmp_path / "t.tif", tile)
+
+    # all pixels at the given max: last color, not the middle one
+    png = render(tif, tmp_path / "t.png", value_range=(None, value))
+    assert rgba(png, 128, 128) == tuple(int(c) for c in GRAY.rgba_list[255])
+    png = render(tif, tmp_path / "t.png", value_range=(value, None), overwrite=True)
+    assert rgba(png, 128, 128) == tuple(int(c) for c in GRAY.rgba_list[0])
+
+
+def test_tile_bounds_must_not_cross_antimeridian(tmp_path):
+    src = write_tif(tmp_path / "in.tif", np.ones((8, 8)), (170, 0, 180, 10))
+
+    with pytest.raises(ValueError, match="antimeridian"):
+        tile_from_rasters(
+            [src],
+            tmp_path / "t.tif",
+            bounds=(170, 0, -170, 10),
+            crs="EPSG:4326",
+            shape=(8, 8),
+        )
+
+
+def test_tile_checks_arguments_when_output_exists(tmp_path):
+    tile = morecantile.Tile(8, 3, 3)
+    src = write_tif(tmp_path / "in.tif", np.ones((8, 8)), WGS.xy_bounds(tile))
+    tif = cut([src], tmp_path / "t.tif", tile)
+
+    with pytest.raises(ValueError, match="pixel_selection"):
+        cut([src], tif, tile, pixel_selection="frist")
+    with pytest.raises(ValueError, match="source_paths"):
+        cut([], tif, tile)
+
+
+def test_cli_prints_strict_json_for_nan_nodata(tmp_path):
+    src = write_tif(tmp_path / "in.tif", np.ones((8, 8)), (0, 0, 1, 1), nodata=np.nan)
+
+    result = subprocess.run(
+        [sys.executable, "-m", "pdgraster", "describe-sources", str(src)],
+        capture_output=True,
+        text=True,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert "NaN" not in result.stdout
+    [info] = json.loads(result.stdout)
+    assert info["nodata"] is None

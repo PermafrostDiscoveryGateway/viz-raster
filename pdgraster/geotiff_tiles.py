@@ -17,7 +17,6 @@ float32 can't represent exactly (e.g. -9999.9) still match.
 
 import math
 import warnings
-from contextlib import contextmanager
 from pathlib import Path
 
 import numpy as np
@@ -41,26 +40,20 @@ from .operations import _produce, _valid_image, _valid_raster
 from .Palette import Palette
 from .WebImage import WebImage
 
-# Value used to mark masked pixels for WebImage, which can't detect NaN as
-# nodata. Exactly representable in float32, so it survives conversion.
-NODATA_SENTINEL = float(np.finfo(np.float32).min)
 # Default max dimension of the decimated reads used to compute value ranges
 RANGE_SAMPLE_SIZE = 1024
 
 
-@contextmanager
-def _quiet_rio_tiler():
-    """Hide rio-tiler's overview and zoom warnings.
-
-    They are expected here: sources are opened once per tile, and low zoom
-    levels are read directly from them. ``describe_sources`` reports
-    missing overviews instead.
-    """
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", NoOverviewWarning)
-        # By message: ZoomOutsideNativeRangeWarning isn't in all rio-tiler versions
-        warnings.filterwarnings("ignore", message=r".*below the dataset minzoom")
-        yield
+# Hide rio-tiler's overview and zoom warnings. They are expected here:
+# sources are opened once per tile, and low zoom levels are read directly
+# from them; ``describe_sources`` reports missing overviews instead. The
+# filters are installed once, at import, because changing them per call
+# (warnings.catch_warnings) isn't thread-safe. They only match rio-tiler.
+warnings.filterwarnings("ignore", category=NoOverviewWarning)
+# By message: ZoomOutsideNativeRangeWarning isn't in all rio-tiler versions
+warnings.filterwarnings(
+    "ignore", message=r".*below the dataset minzoom", module=r"rio_tiler(\.|$)"
+)
 
 
 def nodata_mask(data, *nodata_vals):
@@ -230,7 +223,6 @@ def _bbox(bounds):
     return tuple(bounds)
 
 
-@_quiet_rio_tiler()
 def tile_from_rasters(
     source_paths,
     output_path,
@@ -261,7 +253,8 @@ def tile_from_rasters(
         32-bit integer sources).
     bounds : dict or sequence
         Tile bounds in ``crs``: a dict with ``left``, ``right``,
-        ``bottom``, ``top`` keys, or (left, bottom, right, top).
+        ``bottom``, ``top`` keys, or (left, bottom, right, top). Left must
+        be less than right, so a tile can't cross the antimeridian.
     crs : str or rasterio.crs.CRS
         CRS of the tile.
     shape : tuple of int
@@ -284,14 +277,23 @@ def tile_from_rasters(
         ``output_path`` is then removed, so outdated tiles don't remain).
     """
     output_path = Path(output_path)
-    if not overwrite and _valid_raster(output_path):
-        return output_path
+    # Check arguments even when the output exists, so bad config isn't hidden
     paths = [str(p) for p in source_paths]
     if not paths:
         raise ValueError("source_paths must not be empty")
     crs = CRS.from_user_input(crs)
     bbox = _bbox(bounds)
+    if not (bbox[0] < bbox[2] and bbox[1] < bbox[3]):
+        raise ValueError(
+            f"bounds must have left < right and bottom < top: {bounds} "
+            "(split tiles that cross the antimeridian)"
+        )
     height, width = (int(v) for v in shape)
+    if height < 1 or width < 1:
+        raise ValueError(f"shape must be positive: {shape}")
+    pixel_selection = _pixel_selection(pixel_selection)
+    if not overwrite and _valid_raster(output_path):
+        return output_path
     if nodata is None:
         nodata = math.nan
     with rasterio.open(paths[0]) as src:
@@ -310,9 +312,7 @@ def tile_from_rasters(
             )
 
     try:
-        img, _ = mosaic_reader(
-            paths, read, pixel_selection=_pixel_selection(pixel_selection)
-        )
+        img, _ = mosaic_reader(paths, read, pixel_selection=pixel_selection)
     except (TileOutsideBounds, PointOutsideBounds, EmptyMosaicError):
         output_path.unlink(missing_ok=True)
         return None
@@ -366,8 +366,9 @@ def render_geotiff_tile(
 ):
     """Style one band of a GeoTIFF tile as a PNG, with strict nodata handling.
 
-    Pixels that are NaN, infinite, equal to the file's nodata value, or
-    equal to ``nodata`` get the palette's nodata color. Nothing is written
+    Pixels that are NaN, infinite, masked by the file (its nodata value or
+    an internal mask or alpha band), or equal to ``nodata`` get the
+    palette's nodata color. Nothing is written
     when every pixel of the band is nodata.
 
     Parameters
@@ -416,7 +417,8 @@ def render_geotiff_tile(
             return output_path
         data = src.read(band)
         file_nodata = src.nodatavals[band - 1]
-    mask = nodata_mask(data, file_nodata, nodata)
+        file_mask = src.read_masks(band) == 0
+    mask = file_mask | nodata_mask(data, file_nodata, nodata)
     if mask.all():
         output_path.unlink(missing_ok=True)
         return None
@@ -430,15 +432,16 @@ def render_geotiff_tile(
         if lo is None and hi is None:
             lo, hi = vmin, vmax
         elif lo is None:
-            lo = vmin if vmin < hi else hi - 1
+            lo = vmin if vmin < hi else float(np.nextafter(hi, -math.inf))
         else:
-            hi = vmax if vmax > lo else lo + 1
+            hi = vmax if vmax > lo else float(np.nextafter(lo, math.inf))
 
-    image = np.where(mask, NODATA_SENTINEL, data.astype("float64"))
+    # WebImage gives NaN pixels the nodata color
+    image = np.where(mask, np.nan, data.astype("float64"))
     style = _as_palette(palette)
 
     def produce(temp):
-        WebImage(image, style, lo, hi, NODATA_SENTINEL).save(str(temp))
+        WebImage(image, style, lo, hi).save(str(temp))
         with Image.open(temp) as img:
             img.load()
 

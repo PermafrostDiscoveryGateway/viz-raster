@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import math
 
 from .operations import (
     calculate_ranges,
@@ -193,5 +194,16 @@ def main(argv=None):
         0 on success.
     """
     result = _dispatch(_parser().parse_args(argv))
-    print(json.dumps(result, default=str))
+    print(json.dumps(_json_safe(result), default=str, allow_nan=False))
     return 0
+
+
+def _json_safe(value):
+    """Replace NaN and infinite floats with None, which JSON can represent."""
+    if isinstance(value, dict):
+        return {key: _json_safe(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_safe(item) for item in value]
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    return value
