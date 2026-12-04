@@ -7,6 +7,9 @@ from PIL import Image
 from shapely.geometry import box
 
 from pdgraster.operations import (
+    _produce,
+    _temp_sibling,
+    _valid_raster,
     calculate_ranges,
     compose_parent,
     rasterize_tile,
@@ -238,3 +241,86 @@ def test_render_web_tile_preserves_constant_band(tmp_path):
     with Image.open(output) as image:
         pixels = [image.getpixel((x, y)) for x in range(2) for y in range(2)]
     assert len(set(pixels)) == 1
+
+
+def test_temp_names_are_unique(tmp_path):
+    output = tmp_path / "tile.tif"
+    assert _temp_sibling(output) != _temp_sibling(output)
+    assert _temp_sibling(output).name.startswith(".tile.tmp")
+
+
+def test_failed_writer_keeps_valid_output_from_another_writer(tmp_path):
+    child, output = tmp_path / "child.tif", tmp_path / "parent.tif"
+    _tif(child, np.ones((1, 2, 2), dtype=np.uint8))
+
+    def fail(temp):
+        # Another worker finishes this tile while this one is writing
+        _tif(output, np.full((1, 2, 2), 7, dtype=np.uint8))
+        raise RuntimeError("boom")
+
+    with pytest.raises(RuntimeError, match="boom"):
+        _produce(output, True, _valid_raster, fail)
+
+    assert rasterio.open(output).read(1).tolist() == [[7, 7], [7, 7]]
+
+
+def test_compose_parent_to_bare_filename(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    _tif(tmp_path / "child.tif", np.ones((1, 2, 2), dtype=np.uint8))
+
+    result = compose_parent(
+        ["child.tif"],
+        "parent.tif",
+        bounds={"left": 0, "right": 1, "bottom": 0, "top": 1},
+        shape=(2, 2),
+        resampling="nearest",
+    )
+
+    assert (tmp_path / result).is_file()
+
+
+def _float_tif(path, data, nodata=None):
+    with rasterio.open(
+        path,
+        "w",
+        driver="GTiff",
+        height=2,
+        width=2,
+        count=1,
+        dtype="float32",
+        crs="EPSG:3857",
+        transform=from_bounds(0, 0, 1, 1, 2, 2),
+        nodata=nodata,
+    ) as dataset:
+        dataset.write(np.asarray(data, dtype="float32").reshape(1, 2, 2))
+
+
+@pytest.mark.parametrize("nodata", [None, float("nan")])
+def test_render_web_tile_makes_nan_pixels_nodata(tmp_path, nodata):
+    source, output = tmp_path / "source.tif", tmp_path / "tile.png"
+    _float_tif(source, [0, np.nan, 3, 3])
+
+    render_web_tile(
+        source,
+        output,
+        band=1,
+        value_range=(0, 3),
+        palette=(["#000000", "#ffffff"], "#00000000"),
+        nodata=nodata,
+    )
+
+    with Image.open(output) as image:
+        assert image.getpixel((0, 0)) == (0, 0, 0, 255)
+        assert image.getpixel((1, 0)) == (0, 0, 0, 0)
+
+
+def test_render_web_tile_checks_arguments_when_output_exists(tmp_path):
+    source, output = tmp_path / "source.tif", tmp_path / "tile.png"
+    _tif(source, np.arange(4, dtype=np.uint8).reshape(1, 2, 2))
+    kwargs = dict(palette=(["#000000", "#ffffff"], "#00000000"), nodata=None)
+    render_web_tile(source, output, band=1, value_range=(0, 3), **kwargs)
+
+    with pytest.raises(ValueError, match="Invalid band"):
+        render_web_tile(source, output, band=2, value_range=(0, 3), **kwargs)
+    with pytest.raises(ValueError, match="finite"):
+        render_web_tile(source, output, band=1, value_range=(0, None), **kwargs)

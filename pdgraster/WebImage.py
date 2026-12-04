@@ -101,7 +101,8 @@ class WebImage:
         height = self.height
         width = self.width
         image_data = image_data.astype(float)
-        no_data_mask = image_data == nodata_val
+        # NaN is always nodata: it can't be scaled to a color index
+        no_data_mask = (image_data == nodata_val) | np.isnan(image_data)
 
         # set the nodata value to np.nan
         if len(no_data_mask):
