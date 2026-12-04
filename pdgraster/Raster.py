@@ -377,7 +377,7 @@ class Raster:
         """
 
         dirname = os.path.dirname(output_path)
-        if not os.path.exists(dirname):
+        if dirname and not os.path.exists(dirname):
             os.makedirs(dirname)
 
         prof = self.profile

@@ -3,8 +3,8 @@
 These are the GeoTIFF-input counterparts of ``rasterize_tile`` and
 ``render_web_tile``: ``tile_from_rasters`` cuts one tile out of a set of
 source GeoTIFFs (in any CRS, overlapping or not) and writes it as a
-float32 GeoTIFF, and ``render_geotiff_tile`` styles one band of such a
-tile as a PNG. Every zoom level is read directly from the sources, so no
+float32 GeoTIFF (with NaN as nodata by default), and
+``render_geotiff_tile`` styles one band of such a tile as a PNG. Every zoom level is read directly from the sources, so no
 parent tiles need to be composed. ``describe_sources`` and
 ``calculate_source_ranges`` provide what a caller needs to plan the
 tiles and choose one color stretch for all of them.
@@ -185,6 +185,10 @@ def calculate_source_ranges(
             bands = list(range(1, src.count + 1))
     if nodata_vals is None:
         nodata_vals = [None] * len(bands)
+    if len(nodata_vals) != len(bands):
+        raise ValueError(
+            f"nodata_vals has {len(nodata_vals)} values for {len(bands)} bands"
+        )
     ranges = []
     for bidx, exclude in zip(bands, nodata_vals):
         mins, maxs = [], []
@@ -257,8 +261,8 @@ def tile_from_rasters(
     shape : tuple of int
         Output ``(height, width)`` in pixels.
     nodata : float, optional
-        Nodata value of the output. Defaults to the first source's nodata
-        value, or NaN if it has none.
+        Nodata value of the output. Defaults to NaN, which can't collide
+        with a valid value of any source.
     pixel_selection : str or rio-tiler MosaicMethod, optional
         How to choose a value where sources overlap: a rio-tiler
         ``PixelSelectionMethod`` name such as "first" or "highest", or a
@@ -270,7 +274,8 @@ def tile_from_rasters(
     -------
     pathlib.Path or None
         Path to the written (or skipped, still valid) raster file, or
-        None if the tile has no valid data.
+        None if the tile has no valid data (any existing file at
+        ``output_path`` is then removed, so outdated tiles don't remain).
     """
     output_path = Path(output_path)
     if not overwrite and _valid_raster(output_path):
@@ -282,9 +287,7 @@ def tile_from_rasters(
     bbox = _bbox(bounds)
     height, width = (int(v) for v in shape)
     if nodata is None:
-        with rasterio.open(paths[0]) as src:
-            nodata = src.nodata
-        nodata = math.nan if nodata is None else nodata
+        nodata = math.nan
 
     def read(asset, *args, **kwargs):
         with Reader(asset) as src:
@@ -303,11 +306,13 @@ def tile_from_rasters(
             paths, read, pixel_selection=_pixel_selection(pixel_selection)
         )
     except (TileOutsideBounds, PointOutsideBounds, EmptyMosaicError):
+        output_path.unlink(missing_ok=True)
         return None
 
     arr = np.ma.masked_invalid(img.array.astype("float32"))
     invalid = np.ma.getmaskarray(arr)
     if invalid.all():
+        output_path.unlink(missing_ok=True)
         return None
     data = np.where(invalid, nodata, arr.data).astype("float32")
 
@@ -322,11 +327,17 @@ def tile_from_rasters(
             "transform": from_bounds(*bbox, width, height),
             "nodata": nodata,
         }
-        Path(temp).parent.mkdir(parents=True, exist_ok=True)
         with rasterio.open(temp, "w", **profile) as dst:
             dst.write(data)
 
     return _produce(output_path, True, _valid_raster, produce)
+
+
+def _is_finite_number(value):
+    try:
+        return math.isfinite(value)
+    except TypeError:
+        return False
 
 
 def _as_palette(palette):
@@ -357,7 +368,7 @@ def render_geotiff_tile(
     value_range : pair or dict
         ``(min, max)`` mapped to the first and last palette colors, or a
         dict with ``min``/``max`` keys. An end that is None is taken from
-        this tile's valid pixels.
+        this tile's valid pixels. Ends must be finite, and min <= max.
     palette : Palette, dict, or sequence
         Style for values; dicts take ``colors`` plus optional ``nodata_color``.
     nodata : float, optional
@@ -369,28 +380,36 @@ def render_geotiff_tile(
     -------
     pathlib.Path or None
         Path to the written (or skipped, still valid) image file, or None
-        if the band has no valid pixels.
+        if the band has no valid pixels (any existing file at
+        ``output_path`` is then removed, so outdated tiles don't remain).
     """
     output_path = Path(output_path)
-    if not overwrite and _valid_image(output_path):
-        return output_path
-    with rasterio.open(input_path) as src:
-        if band < 1 or band > src.count:
-            raise ValueError(f"Invalid band: {band}")
-        data = src.read(band)
-        file_nodata = src.nodatavals[band - 1]
-    mask = nodata_mask(data, file_nodata, nodata)
-    if mask.all():
-        return None
-
+    # Check arguments even when the output exists, so bad config isn't hidden
     if isinstance(value_range, dict):
         lo, hi = value_range.get("min"), value_range.get("max")
     else:
         lo, hi = value_range
+    for end in (lo, hi):
+        if end is not None and not _is_finite_number(end):
+            raise ValueError(f"value_range ends must be finite or None: {value_range}")
+    with rasterio.open(input_path) as src:
+        if band < 1 or band > src.count:
+            raise ValueError(f"Invalid band: {band}")
+        if not overwrite and _valid_image(output_path):
+            return output_path
+        data = src.read(band)
+        file_nodata = src.nodatavals[band - 1]
+    mask = nodata_mask(data, file_nodata, nodata)
+    if mask.all():
+        output_path.unlink(missing_ok=True)
+        return None
+
     if lo is None or hi is None:
         valid = data[~mask]
         lo = float(valid.min()) if lo is None else lo
         hi = float(valid.max()) if hi is None else hi
+    if lo > hi:
+        raise ValueError(f"value_range min ({lo}) is greater than max ({hi})")
 
     image = np.where(mask, NODATA_SENTINEL, data.astype("float64"))
     style = _as_palette(palette)

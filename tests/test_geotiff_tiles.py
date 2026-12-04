@@ -56,9 +56,15 @@ def cut(sources, out, tile, tms=WGS, **kwargs):
     )
 
 
-def render(tif, png, value_range=(0, 3), nodata=None, **kwargs):
+def render(tif, png, value_range=(0, 3), nodata=None, band=1, **kwargs):
     return render_geotiff_tile(
-        tif, png, band=1, value_range=value_range, palette=GRAY, nodata=nodata, **kwargs
+        tif,
+        png,
+        band=band,
+        value_range=value_range,
+        palette=GRAY,
+        nodata=nodata,
+        **kwargs,
     )
 
 
@@ -118,7 +124,7 @@ def test_tiles_align_with_bounds_and_nodata_is_transparent(tmp_path, tms_id, par
     with rasterio.open(tif) as ds:
         assert ds.crs == tms.rasterio_crs
         assert ds.dtypes == ("float32",)
-        assert ds.nodata == NODATA
+        assert np.isnan(ds.nodata)
         assert np.allclose(ds.bounds, tms.xy_bounds(parent))
 
 
@@ -190,7 +196,7 @@ def test_nodata_values_are_transparent(tmp_path, nodata_val, value_range):
 
 
 @pytest.mark.parametrize("file_nodata", [NODATA, -9999.9, None])
-def test_file_nodata_is_kept_and_transparent(tmp_path, file_nodata):
+def test_file_nodata_becomes_nan_and_transparent(tmp_path, file_nodata):
     tile = morecantile.Tile(8, 3, 3)
     data = np.full((16, 16), 2, dtype="float32")
     data[:8] = np.nan if file_nodata is None else file_nodata
@@ -200,10 +206,8 @@ def test_file_nodata_is_kept_and_transparent(tmp_path, file_nodata):
     png = render(tif, tmp_path / "t.png")
 
     with rasterio.open(tif) as ds:
-        if file_nodata is None:
-            assert np.isnan(ds.nodata)
-        else:
-            assert np.float32(ds.nodata) == np.float32(file_nodata)
+        assert np.isnan(ds.nodata)
+        assert np.isnan(ds.read(1)[:128]).all()
     assert rgba(png, 64, 128)[3] == 0
     assert rgba(png, 192, 128) == gray(2, 0, 3)
 
@@ -338,3 +342,81 @@ def test_cli_cuts_and_renders_a_tile(tmp_path):
     )
     assert rgba(tmp_path / png, 200, 200) == gray(3, 0, 3)
     assert rgba(tmp_path / png, 50, 200)[3] == 0
+
+
+def test_valid_value_equal_to_another_sources_nodata_is_kept(tmp_path):
+    # a's nodata is -9999; in b, -9999 is a real value
+    tile = morecantile.Tile(8, 3, 3)
+    left, bottom, right, top = WGS.xy_bounds(tile)
+    mid = (left + right) / 2
+    a = write_tif(tmp_path / "a.tif", np.full((16, 8), 1), (left, bottom, mid, top))
+    b = write_tif(
+        tmp_path / "b.tif",
+        np.full((16, 8), NODATA),
+        (mid, bottom, right, top),
+        nodata=None,
+    )
+
+    tif = cut([a, b], tmp_path / "t.tif", tile)
+
+    with rasterio.open(tif) as ds:
+        assert np.isnan(ds.nodata)
+        data = ds.read(1)
+    assert (data[:, :128] == 1).all()
+    assert (data[:, 128:] == NODATA).all()
+
+
+def test_tile_that_becomes_empty_removes_old_outputs(tmp_path):
+    tile = morecantile.Tile(8, 3, 3)
+    src = write_tif(tmp_path / "in.tif", np.ones((8, 8)), WGS.xy_bounds(tile))
+    tif = cut([src], tmp_path / "t.tif", tile)
+    png = render(tif, tmp_path / "t.png")
+
+    # The source now has no data in this tile
+    write_tif(src, np.full((8, 8), NODATA), WGS.xy_bounds(tile))
+    assert cut([src], tif, tile, overwrite=True) is None
+    assert not tif.exists()
+
+    tif = write_tif(tif, np.full((8, 8), NODATA), WGS.xy_bounds(tile))
+    assert render(tif, png, overwrite=True) is None
+    assert not png.exists()
+
+
+def test_calculate_source_ranges_needs_a_nodata_value_per_band(tmp_path):
+    src = write_tif(tmp_path / "in.tif", np.ones((3, 8, 8)), (0, 0, 1, 1))
+
+    with pytest.raises(ValueError, match="nodata_vals"):
+        calculate_source_ranges([src], nodata_vals=[0])
+
+
+@pytest.mark.parametrize(
+    "value_range", [(np.nan, 3), (0, np.inf), (-np.inf, None), ("a", 3)]
+)
+def test_render_rejects_non_finite_value_range(tmp_path, value_range):
+    tile = morecantile.Tile(8, 3, 3)
+    src = write_tif(tmp_path / "in.tif", np.ones((8, 8)), WGS.xy_bounds(tile))
+    tif = cut([src], tmp_path / "t.tif", tile)
+
+    with pytest.raises(ValueError, match="finite"):
+        render(tif, tmp_path / "t.png", value_range=value_range)
+
+
+def test_render_rejects_min_above_filled_max(tmp_path):
+    tile = morecantile.Tile(8, 3, 3)
+    src = write_tif(tmp_path / "in.tif", np.ones((8, 8)), WGS.xy_bounds(tile))
+    tif = cut([src], tmp_path / "t.tif", tile)
+
+    with pytest.raises(ValueError, match="greater than max"):
+        render(tif, tmp_path / "t.png", value_range=(5, None))
+
+
+def test_render_checks_arguments_when_output_exists(tmp_path):
+    tile = morecantile.Tile(8, 3, 3)
+    src = write_tif(tmp_path / "in.tif", np.ones((8, 8)), WGS.xy_bounds(tile))
+    tif = cut([src], tmp_path / "t.tif", tile)
+    png = render(tif, tmp_path / "t.png")
+
+    with pytest.raises(ValueError, match="Invalid band"):
+        render(tif, png, band=2)
+    with pytest.raises(ValueError, match="finite"):
+        render(tif, png, value_range=(0, np.nan))
