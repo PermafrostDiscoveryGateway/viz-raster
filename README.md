@@ -169,14 +169,17 @@ from pdgraster import (
 
 describe_sources(["a.tif", "b.tif"])  # bounds, band count, nodata, ... per source
 calculate_source_ranges(["a.tif", "b.tif"])  # approximate [(min, max), ...] per band
-tile_from_rasters(["a.tif", "b.tif"], "tile.tif", bounds={...}, crs="EPSG:4326",
-                  shape=(256, 256))  # None if the tile has no data
+tile_from_rasters(["a.tif", "b.tif"], "tile.tif", bounds={...},
+                  crs="EPSG:4326")  # 256x256 by default; None if the tile has no data
 render_geotiff_tile("tile.tif", "tile.png", band=1, value_range=(0, 9),
                     palette=(["#000000", "#ffffff"], "#00000000"), nodata=None)
 ```
 
 `tile_from_rasters` writes all bands as float32 (float64 when the sources
-need it to keep their values), with NaN as nodata unless `nodata` is given. `render_geotiff_tile` makes pixels transparent when
+need it to keep their values), with NaN as nodata unless `nodata` is given.
+`source_nodata` gives values (one, or one per band) that mark no data in the
+sources besides their own nodata value; they are masked before overlapping
+sources are combined, so they don't hide data in a later source. `render_geotiff_tile` makes pixels transparent when
 they are NaN, equal the file's nodata value, or equal `nodata`, comparing in
 float32 so that values such as -9999.9 match. Both return None when there is
 no valid data, and remove any existing output file so that outdated tiles
@@ -193,7 +196,7 @@ python -m pdgraster describe-sources a.tif b.tif
 python -m pdgraster calculate-source-ranges a.tif b.tif
 python -m pdgraster tile-from-rasters a.tif b.tif tile.tif \
   --bounds '{"left": -180, "bottom": -90, "right": 0, "top": 90}' \
-  --crs EPSG:4326 --shape '[256, 256]'
+  --crs EPSG:4326
 python -m pdgraster render-geotiff-tile tile.tif tile.png --band 1 \
   --value-range '[0, 9]' --palette '[["#000000", "#ffffff"], "#00000000"]'
 ```

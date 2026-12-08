@@ -49,7 +49,7 @@ RANGE_SAMPLE_SIZE = 1024
 # from them; ``describe_sources`` reports missing overviews instead. The
 # filters are installed once, at import, because changing them per call
 # (warnings.catch_warnings) isn't thread-safe. They only match rio-tiler.
-warnings.filterwarnings("ignore", category=NoOverviewWarning)
+warnings.filterwarnings("ignore", category=NoOverviewWarning, module=r"rio_tiler(\.|$)")
 # By message: ZoomOutsideNativeRangeWarning isn't in all rio-tiler versions
 warnings.filterwarnings(
     "ignore", message=r".*below the dataset minzoom", module=r"rio_tiler(\.|$)"
@@ -206,15 +206,17 @@ def calculate_source_ranges(
     return ranges
 
 
-def _pixel_selection(method):
-    """Resolve a pixel selection name (e.g. "first") to a rio-tiler method."""
-    if isinstance(method, str):
-        try:
-            return PixelSelectionMethod[method].value
-        except KeyError:
-            names = [m.name for m in PixelSelectionMethod]
-            raise ValueError(f"pixel_selection must be one of {names}") from None
-    return method
+def _pixel_selection(name):
+    """Resolve a pixel selection name (e.g. "first") to a rio-tiler method.
+
+    Only names are accepted: the method class is instantiated for each
+    tile, so no state is carried from one tile to the next.
+    """
+    try:
+        return PixelSelectionMethod[name].value
+    except KeyError:
+        names = [m.name for m in PixelSelectionMethod]
+        raise ValueError(f"pixel_selection must be one of {names}") from None
 
 
 def _bbox(bounds):
@@ -229,8 +231,9 @@ def tile_from_rasters(
     *,
     bounds,
     crs,
-    shape,
+    shape=(256, 256),
     nodata=None,
+    source_nodata=None,
     pixel_selection="first",
     overwrite=False,
 ):
@@ -245,7 +248,8 @@ def tile_from_rasters(
     ----------
     source_paths : list of str or pathlib.Path
         Source GeoTIFFs, in priority order; all must have the same bands.
-        Sources that don't intersect the tile are skipped.
+        Every source is opened and read for the tile, so pass only the
+        sources that intersect it.
     output_path : str or pathlib.Path
         Destination GeoTIFF; it has all bands of the sources, with the
         first source's band descriptions. It is float32, or float64 when
@@ -257,15 +261,19 @@ def tile_from_rasters(
         be less than right, so a tile can't cross the antimeridian.
     crs : str or rasterio.crs.CRS
         CRS of the tile.
-    shape : tuple of int
-        Output ``(height, width)`` in pixels.
+    shape : tuple of int, optional
+        Output ``(height, width)`` in pixels. Defaults to (256, 256).
     nodata : float, optional
         Nodata value of the output. Defaults to NaN, which can't collide
         with a valid value of any source.
-    pixel_selection : str or rio-tiler MosaicMethod, optional
+    source_nodata : float or list, optional
+        Values that are nodata in every source, besides each source's own
+        nodata value and mask: one value for all bands, or one per band
+        (None for none). They, and NaN/inf, are masked before the sources
+        are mosaicked, so they don't hide valid data in a later source.
+    pixel_selection : str, optional
         How to choose a value where sources overlap: a rio-tiler
-        ``PixelSelectionMethod`` name such as "first" or "highest", or a
-        mosaic method class/instance.
+        ``PixelSelectionMethod`` name such as "first" or "highest".
     overwrite : bool, optional
         Rewrite even when the destination is already a valid raster.
 
@@ -292,6 +300,8 @@ def tile_from_rasters(
     if height < 1 or width < 1:
         raise ValueError(f"shape must be positive: {shape}")
     pixel_selection = _pixel_selection(pixel_selection)
+    if source_nodata is not None and not isinstance(source_nodata, (list, tuple)):
+        source_nodata = [source_nodata]
     if not overwrite and _valid_raster(output_path):
         return output_path
     if nodata is None:
@@ -301,7 +311,7 @@ def tile_from_rasters(
 
     def read(asset, *args, **kwargs):
         with Reader(asset) as src:
-            return src.part(
+            img = src.part(
                 bbox,
                 dst_crs=crs,
                 bounds_crs=crs,
@@ -310,6 +320,17 @@ def tile_from_rasters(
                 max_size=None,
                 **kwargs,
             )
+        # Mask NaN/inf (and the configured nodata) so later sources can
+        # fill those pixels
+        arr = img.array
+        vals = source_nodata or [None]
+        if len(vals) == 1:
+            vals = vals * arr.shape[0]
+        mask = np.ma.getmaskarray(arr).copy()
+        for b, val in zip(range(arr.shape[0]), vals, strict=True):
+            mask[b] |= nodata_mask(arr.data[b], val)
+        arr.mask = mask
+        return img
 
     try:
         img, _ = mosaic_reader(paths, read, pixel_selection=pixel_selection)
@@ -381,10 +402,9 @@ def render_geotiff_tile(
         1-based band index to render.
     value_range : pair or dict
         ``(min, max)`` mapped to the first and last palette colors, or a
-        dict with ``min``/``max`` keys. An end that is None is taken from
-        this tile's valid pixels; if that end falls on the wrong side of
-        the given end (e.g. min 0 on an all-negative tile), all pixels get
-        the color of the given end. Ends must be finite, and min <= max.
+        dict with ``min``/``max`` keys. Both ends must be finite numbers,
+        with min <= max. Use the same range for every tile of a layer
+        (``calculate_source_ranges`` gives the data's range).
     palette : Palette, dict, or sequence
         Style for values; dicts take ``colors`` plus optional ``nodata_color``.
     nodata : float, optional
@@ -405,10 +425,9 @@ def render_geotiff_tile(
         lo, hi = value_range.get("min"), value_range.get("max")
     else:
         lo, hi = value_range
-    for end in (lo, hi):
-        if end is not None and not _is_finite_number(end):
-            raise ValueError(f"value_range ends must be finite or None: {value_range}")
-    if lo is not None and hi is not None and lo > hi:
+    if not (_is_finite_number(lo) and _is_finite_number(hi)):
+        raise ValueError(f"value_range needs two finite ends: {value_range}")
+    if lo > hi:
         raise ValueError(f"value_range min ({lo}) is greater than max ({hi})")
     with rasterio.open(input_path) as src:
         if band < 1 or band > src.count:
@@ -422,19 +441,6 @@ def render_geotiff_tile(
     if mask.all():
         output_path.unlink(missing_ok=True)
         return None
-
-    if lo is None or hi is None:
-        valid = data[~mask]
-        vmin, vmax = float(valid.min()), float(valid.max())
-        # If the computed end reaches past the given one, every valid pixel
-        # is at or beyond the given end, so any opposite end gives all of
-        # them that end's color.
-        if lo is None and hi is None:
-            lo, hi = vmin, vmax
-        elif lo is None:
-            lo = vmin if vmin < hi else float(np.nextafter(hi, -math.inf))
-        else:
-            hi = vmax if vmax > lo else float(np.nextafter(lo, math.inf))
 
     # WebImage gives NaN pixels the nodata color
     image = np.where(mask, np.nan, data.astype("float64"))

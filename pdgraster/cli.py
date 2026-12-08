@@ -90,8 +90,9 @@ def _parser():
     cut.add_argument("output_path")
     cut.add_argument("--bounds", required=True, type=_json)
     cut.add_argument("--crs", required=True)
-    cut.add_argument("--shape", required=True, type=_json)
+    cut.add_argument("--shape", default=[256, 256], type=_json)
     cut.add_argument("--nodata", default=None, type=_json)
+    cut.add_argument("--source-nodata", default=None, type=_json)
     cut.add_argument("--pixel-selection", default="first")
     cut.add_argument("--overwrite", action="store_true")
 
@@ -156,6 +157,7 @@ def _dispatch(args):
             crs=args.crs,
             shape=tuple(args.shape),
             nodata=args.nodata,
+            source_nodata=args.source_nodata,
             pixel_selection=args.pixel_selection,
             overwrite=args.overwrite,
         )

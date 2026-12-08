@@ -174,8 +174,7 @@ def test_projected_source_is_written_in_requested_crs(tmp_path):
 
 
 @pytest.mark.parametrize("nodata_val", [0, -9999.0, -9999.9, 0.1, -3.4e38, np.nan])
-@pytest.mark.parametrize("value_range", [(0, 10), (None, None)])
-def test_nodata_values_are_transparent(tmp_path, nodata_val, value_range):
+def test_nodata_values_are_transparent(tmp_path, nodata_val):
     tile = morecantile.Tile(8, 3, 3)
     data = np.full((16, 16), nodata_val, dtype="float32")
     data[8:] = 5
@@ -184,15 +183,13 @@ def test_nodata_values_are_transparent(tmp_path, nodata_val, value_range):
     nodata = None if np.isnan(nodata_val) else nodata_val
 
     tif = cut([src], tmp_path / "t.tif", tile)
-    png = render(tif, tmp_path / "t.png", value_range=value_range, nodata=nodata)
+    png = render(tif, tmp_path / "t.png", value_range=(0, 10), nodata=nodata)
 
     alpha = np.asarray(Image.open(png))[..., 3]
     assert (alpha[:128] == 0).all()
     assert (alpha[128:] == 255).all()
-    # With no range given, nodata must not stretch the color scale
-    lo, hi = (0, 10) if value_range[0] is not None else (5, 10)
-    assert rgba(png, 192, 64) == gray(5, lo, hi)
-    assert rgba(png, 192, 192) == gray(10, lo, hi)
+    assert rgba(png, 192, 64) == gray(5, 0, 10)
+    assert rgba(png, 192, 192) == gray(10, 0, 10)
 
 
 @pytest.mark.parametrize("file_nodata", [NODATA, -9999.9, None])
@@ -406,7 +403,7 @@ def test_calculate_source_ranges_needs_a_nodata_value_per_band(tmp_path):
 
 
 @pytest.mark.parametrize(
-    "value_range", [(np.nan, 3), (0, np.inf), (-np.inf, None), ("a", 3)]
+    "value_range", [(np.nan, 3), (0, np.inf), (None, 3), (0, None), ("a", 3)]
 )
 def test_render_rejects_non_finite_value_range(tmp_path, value_range):
     tile = morecantile.Tile(8, 3, 3)
@@ -415,37 +412,6 @@ def test_render_rejects_non_finite_value_range(tmp_path, value_range):
 
     with pytest.raises(ValueError, match="finite"):
         render(tif, tmp_path / "t.png", value_range=value_range)
-
-
-@pytest.mark.parametrize(
-    "value_range, values, color",
-    [
-        ((5, None), 1, 0),  # all below the given min: first color
-        ((5, None), 5, 0),
-        ((None, -5), 1, 255),  # all above the given max: last color
-        ((None, -5), -5, 255),
-    ],
-)
-def test_render_one_sided_range_past_the_data(tmp_path, value_range, values, color):
-    tile = morecantile.Tile(8, 3, 3)
-    src = write_tif(tmp_path / "in.tif", np.full((8, 8), values), WGS.xy_bounds(tile))
-    tif = cut([src], tmp_path / "t.tif", tile)
-
-    png = render(tif, tmp_path / "t.png", value_range=value_range)
-
-    assert rgba(png, 128, 128) == tuple(int(c) for c in GRAY.rgba_list[color])
-
-
-def test_render_one_sided_range_within_the_data(tmp_path):
-    tile = morecantile.Tile(8, 3, 3)
-    data = np.tile(np.linspace(4.5, 9, 8, dtype="float32"), (8, 1))
-    src = write_tif(tmp_path / "in.tif", data, WGS.xy_bounds(tile))
-    tif = cut([src], tmp_path / "t.tif", tile)
-
-    png = render(tif, tmp_path / "t.png", value_range=(None, 5))
-
-    # the min comes from the tile (4.5), not from max - 1
-    assert rgba(png, 128, 0) == gray(0, 0, 1)
 
 
 def test_render_rejects_min_above_max(tmp_path):
@@ -550,21 +516,8 @@ def test_real_value_at_float32_min_is_not_nodata(tmp_path):
     src = write_tif(tmp_path / "in.tif", np.full((8, 8), low), WGS.xy_bounds(tile))
     tif = cut([src], tmp_path / "t.tif", tile)
 
-    png = render(tif, tmp_path / "t.png", value_range=(None, 0))
+    png = render(tif, tmp_path / "t.png", value_range=(low, 0))
 
-    assert rgba(png, 128, 128) == tuple(int(c) for c in GRAY.rgba_list[0])
-
-
-def test_one_sided_range_past_huge_values(tmp_path):
-    tile = morecantile.Tile(8, 3, 3)
-    value = 2.0**60
-    src = write_tif(tmp_path / "in.tif", np.full((8, 8), value), WGS.xy_bounds(tile))
-    tif = cut([src], tmp_path / "t.tif", tile)
-
-    # all pixels at the given max: last color, not the middle one
-    png = render(tif, tmp_path / "t.png", value_range=(None, value))
-    assert rgba(png, 128, 128) == tuple(int(c) for c in GRAY.rgba_list[255])
-    png = render(tif, tmp_path / "t.png", value_range=(value, None), overwrite=True)
     assert rgba(png, 128, 128) == tuple(int(c) for c in GRAY.rgba_list[0])
 
 
@@ -605,3 +558,41 @@ def test_cli_prints_strict_json_for_nan_nodata(tmp_path):
     assert "NaN" not in result.stdout
     [info] = json.loads(result.stdout)
     assert info["nodata"] is None
+
+
+@pytest.mark.parametrize("source_nodata", [-9999.0, [-9999.0], [None, -9999.0]])
+def test_source_nodata_does_not_hide_later_sources(tmp_path, source_nodata):
+    # a's -9999 marks no data, but isn't its file nodata value
+    tile = morecantile.Tile(8, 3, 3)
+    bounds = WGS.xy_bounds(tile)
+    a = np.full((2, 8, 8), -9999.0)
+    a[0] = 1
+    a = write_tif(tmp_path / "a.tif", a, bounds, nodata=None)
+    b = write_tif(tmp_path / "b.tif", np.full((2, 8, 8), 5.0), bounds, nodata=None)
+
+    tif = cut([a, b], tmp_path / "t.tif", tile, source_nodata=source_nodata)
+
+    with rasterio.open(tif) as ds:
+        assert (ds.read(1) == 1).all()  # a wins where it has data
+        assert (ds.read(2) == 5).all()  # b shows through a's -9999
+
+
+def test_source_nodata_needs_a_value_per_band(tmp_path):
+    tile = morecantile.Tile(8, 3, 3)
+    src = write_tif(tmp_path / "in.tif", np.ones((3, 8, 8)), WGS.xy_bounds(tile))
+
+    with pytest.raises(ValueError, match="zip"):
+        cut([src], tmp_path / "t.tif", tile, source_nodata=[0, 0])
+
+
+def test_nan_does_not_hide_later_sources(tmp_path):
+    # a's NaN isn't declared as nodata, and no source_nodata is given
+    tile = morecantile.Tile(8, 3, 3)
+    bounds = WGS.xy_bounds(tile)
+    a = write_tif(tmp_path / "a.tif", np.full((8, 8), np.nan), bounds, nodata=None)
+    b = write_tif(tmp_path / "b.tif", np.full((8, 8), 5.0), bounds, nodata=None)
+
+    tif = cut([a, b], tmp_path / "t.tif", tile)
+
+    with rasterio.open(tif) as ds:
+        assert (ds.read(1) == 5).all()
