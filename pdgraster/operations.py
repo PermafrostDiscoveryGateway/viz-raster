@@ -5,6 +5,7 @@ renames it into place, so a failed call never leaves a partial output.
 """
 
 import math
+import uuid
 from pathlib import Path
 
 import numpy as np
@@ -17,7 +18,10 @@ from .WebImage import WebImage
 
 
 def _temp_sibling(output):
-    """Return the hidden temp path used for atomic writes next to output.
+    """Return a unique hidden temp path for an atomic write next to output.
+
+    Each call gets a different name, so concurrent writers of the same
+    output (e.g. retried or duplicated tasks) never share a temp file.
 
     Parameters
     ----------
@@ -27,10 +31,11 @@ def _temp_sibling(output):
     Returns
     -------
     pathlib.Path
-        Sibling path with a leading-dot ``.tmp`` name and the same suffix.
+        Sibling path with a leading-dot ``.tmp-<random>`` name and the same
+        suffix.
     """
     output = Path(output)
-    return output.with_name(f".{output.stem}.tmp{output.suffix}")
+    return output.with_name(f".{output.stem}.tmp-{uuid.uuid4().hex}{output.suffix}")
 
 
 def _valid_raster(path):
@@ -103,20 +108,20 @@ def _produce(output, overwrite, is_valid, produce):
     ------
     Exception
         Re-raises any error from ``produce`` after removing temp output
-        (and removing a previously invalid destination).
+        (and removing the destination if it is invalid). A destination that
+        is valid at that point, e.g. one another worker just wrote, is kept.
     """
     output = Path(output)
     if not overwrite and is_valid(output):
         return Path(output)
-    had_valid = is_valid(output)
+    output.parent.mkdir(parents=True, exist_ok=True)
     temp = _temp_sibling(output)
     try:
         produce(temp)
-        output.parent.mkdir(parents=True, exist_ok=True)
         temp.replace(output)
     except Exception:
         temp.unlink(missing_ok=True)
-        if not had_valid:
+        if not is_valid(output):
             output.unlink(missing_ok=True)
         raise
     return Path(output)
@@ -284,20 +289,24 @@ def render_web_tile(
     pathlib.Path
         Path to the written (or skipped, still valid) image file.
     """
+    if isinstance(value_range, dict):
+        minimum, maximum = value_range["min"], value_range["max"]
+    else:
+        minimum, maximum = value_range
+    try:
+        bounded = math.isfinite(minimum) and math.isfinite(maximum)
+    except TypeError:
+        bounded = False
+    if not bounded:
+        raise ValueError("value_range must be a finite (min, max) pair")
+    # Check the band even when the output exists, so bad config isn't hidden
+    with rasterio.open(input_path) as source:
+        count = source.count
+    if band < 1 or band > count:
+        raise ValueError(f"Invalid band: {band}")
+
     def produce(temp):
         raster = Raster.from_file(str(input_path))
-        if band < 1 or band > raster.count:
-            raise ValueError(f"Invalid band: {band}")
-        if isinstance(value_range, dict):
-            minimum, maximum = value_range["min"], value_range["max"]
-        else:
-            minimum, maximum = value_range
-        try:
-            bounded = math.isfinite(minimum) and math.isfinite(maximum)
-        except TypeError:
-            bounded = False
-        if not bounded:
-            raise ValueError("value_range must be a finite (min, max) pair")
         if isinstance(palette, Palette):
             style = palette
         elif isinstance(palette, dict):

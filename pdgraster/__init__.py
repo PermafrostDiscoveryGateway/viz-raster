@@ -7,3 +7,9 @@ from .operations import (
     rasterize_tile,
     render_web_tile,
 )
+from .geotiff_tiles import (
+    calculate_source_ranges,
+    describe_sources,
+    render_geotiff_tile,
+    tile_from_rasters,
+)
