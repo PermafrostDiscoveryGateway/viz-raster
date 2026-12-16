@@ -19,7 +19,7 @@ documentation in `ConfigManager.py` for more details.
 
 Cite this software as:
 
-> Robyn Thiessen-Bock, Juliet Cohen, Matt Jones, Lauren Walker, Rushiraj Nenuji, Alyona Kosobokova. 2026. Viz-raster: raster data processing for geospatial visualization (version 1.1.0). Arctic Data Center. doi:10.18739/A2RF5KJ0K
+> Robyn Thiessen-Bock, Juliet Cohen, Matt Jones, Lauren Walker, Rushiraj Nenuji, Alyona Kosobokova. 2026. Viz-raster: raster data processing for geospatial visualization (version 1.2.0). Arctic Data Center. doi:10.18739/A2RF5KJ0K
 
 ## Install
 
